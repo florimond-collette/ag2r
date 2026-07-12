@@ -2609,8 +2609,13 @@ function setBellState(state) {
   _bellBtn.dataset.state = state;
 
   if (state === 'unsubscribed') {
-    _bellIcon.textContent = 'notifications_off';
-    _bellBtn.title = 'Notifications off — tap to enable';
+    if ('Notification' in window && Notification.permission === 'denied') {
+      _bellIcon.textContent = 'notifications_off';
+      _bellBtn.title = 'Notifications blocked — enable in browser settings';
+    } else {
+      _bellIcon.textContent = 'notifications_off';
+      _bellBtn.title = 'Notifications off — tap to enable';
+    }
   } else if (state === 'active') {
     _bellIcon.textContent = 'notifications_active';
     _bellBtn.title = 'Notifications on — tap to pause';
@@ -2618,6 +2623,17 @@ function setBellState(state) {
     _bellIcon.textContent = 'notifications';
     _bellBtn.title = 'Notifications paused — tap to resume';
   }
+}
+
+// Utility helper to wrap a promise in a timeout to prevent indefinite hangs
+function timeoutPromise(promise, ms, errorMsg) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(errorMsg)), ms);
+    promise.then(
+      (res) => { clearTimeout(timer); resolve(res); },
+      (err) => { clearTimeout(timer); reject(err); }
+    );
+  });
 }
 
 // Detect current notification state on page load
@@ -2635,7 +2651,13 @@ async function detectBellState() {
 
   // 2. Check for existing push subscription
   try {
-    const registration = await navigator.serviceWorker.ready;
+    // Prevent hanging forever if worker fails to install/activate
+    const registration = await timeoutPromise(
+      navigator.serviceWorker.ready,
+      5000,
+      'Service Worker activation timed out'
+    );
+    
     const subscription = await registration.pushManager.getSubscription();
     if (!subscription) {
       setBellState('unsubscribed');
@@ -2656,10 +2678,14 @@ async function detectBellState() {
 
     // 4. Check server-side pause state
     const res = await fetchAPI('/push/state');
-    const state = await res.json();
-    setBellState(state.paused ? 'paused' : 'active');
+    if (res.ok) {
+      const state = await res.json();
+      setBellState(state.paused ? 'paused' : 'active');
+    } else {
+      setBellState('unsubscribed');
+    }
   } catch (e) {
-    console.debug('[Bell] Detection error:', e.message);
+    console.warn('[Bell] State detection failed:', e.message);
     setBellState('unsubscribed');
   }
 }
@@ -2672,26 +2698,47 @@ async function handleBellTap() {
   } else if (_bellState === 'active') {
     // Pause
     try {
-      await fetchAPI('/push/pause', { method: 'POST' });
-      setBellState('paused');
+      const res = await fetchAPI('/push/pause', { method: 'POST' });
+      if (res.ok) {
+        setBellState('paused');
+      } else {
+        throw new Error(`Server returned ${res.status}`);
+      }
     } catch (e) {
-      console.debug('[Bell] Pause error:', e.message);
+      console.warn('[Bell] Pause error:', e.message);
     }
   } else if (_bellState === 'paused') {
     // Resume
     try {
-      await fetchAPI('/push/resume', { method: 'POST' });
-      setBellState('active');
+      const res = await fetchAPI('/push/resume', { method: 'POST' });
+      if (res.ok) {
+        setBellState('active');
+      } else {
+        throw new Error(`Server returned ${res.status}`);
+      }
     } catch (e) {
-      console.debug('[Bell] Resume error:', e.message);
+      console.warn('[Bell] Resume error:', e.message);
     }
   }
 }
 
 async function subscribeNotifications() {
+  // 1. Insecure Context Guard
+  if (!window.isSecureContext) {
+    alert('Push notifications require a secure context (HTTPS) to operate.');
+    return;
+  }
+
   try {
     // Register SW first
-    const registration = await navigator.serviceWorker.register('/sw.js');
+    await navigator.serviceWorker.register('/sw.js');
+    
+    // 2. Prevent hanging forever
+    const registration = await timeoutPromise(
+      navigator.serviceWorker.ready,
+      5000,
+      'Service worker failed to become ready'
+    );
 
     // Check existing subscription
     const existing = await registration.pushManager.getSubscription();
@@ -2709,16 +2756,25 @@ async function subscribeNotifications() {
       await existing.unsubscribe();
     }
 
+    // 3. Handle explicit denied permission state
+    if (Notification.permission === 'denied') {
+      alert('Notifications are blocked by your browser settings. Please enable them manually.');
+      setBellState('unsubscribed');
+      return;
+    }
+
     // Request permission if needed
     if (Notification.permission === 'default') {
       const result = await Notification.requestPermission();
       if (result !== 'granted') {
+        console.warn('[Bell] Notification permission request denied.');
         setBellState('unsubscribed');
         return;
       }
     }
 
     if (Notification.permission !== 'granted') {
+      console.warn('[Bell] Notification permission is not granted:', Notification.permission);
       setBellState('unsubscribed');
       return;
     }
@@ -2729,7 +2785,7 @@ async function subscribeNotifications() {
     await fetchAPI('/push/resume', { method: 'POST' });
     setBellState('active');
   } catch (e) {
-    console.debug('[Bell] Subscribe error:', e.message);
+    console.error('[Bell] Subscription flow failed:', e.message);
     setBellState('unsubscribed');
   }
 }
@@ -2754,12 +2810,14 @@ if (_bellBtn) {
 async function checkVapidKeyMatch(subscription) {
   try {
     const res = await fetchAPI('/push/vapid-public-key');
+    if (!res.ok) throw new Error('VAPID key fetch failed');
     const { publicKey } = await res.json();
     const serverKey = urlBase64ToUint8Array(publicKey);
     const subKey = new Uint8Array(subscription.options.applicationServerKey);
     if (serverKey.length !== subKey.length) return false;
     return serverKey.every((b, i) => b === subKey[i]);
-  } catch {
+  } catch (err) {
+    console.warn('[Bell] VAPID key verification failed, assuming match:', err.message);
     // If we can't fetch the key, assume match to avoid breaking existing subscriptions
     return true;
   }
@@ -2767,6 +2825,7 @@ async function checkVapidKeyMatch(subscription) {
 
 async function subscribePush(registration) {
   const res = await fetchAPI('/push/vapid-public-key');
+  if (!res.ok) throw new Error(`VAPID key fetch failed: ${res.status}`);
   const { publicKey } = await res.json();
 
   const subscription = await registration.pushManager.subscribe({
@@ -2778,11 +2837,13 @@ async function subscribePush(registration) {
 }
 
 async function sendSubscription(subscription) {
-  await fetch('/push/subscribe', {
+  const res = await fetchAPI('/push/subscribe', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(subscription),
   });
+  if (!res.ok) {
+    throw new Error(`Server rejected subscription: ${res.status}`);
+  }
 }
 
 function urlBase64ToUint8Array(base64String) {
